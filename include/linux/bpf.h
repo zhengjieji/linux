@@ -1727,6 +1727,15 @@ struct bpf_prog_aux {
 	void __percpu *priv_stack_ptr;
 	struct mutex rejit_mutex; /* serializes BPF_PROG_REJIT on this prog */
 	struct list_head trampoline_users; /* trampolines using this prog, protected by rejit_mutex */
+	/* Set transiently on the tmp prog during BPF_PROG_REJIT verify when the
+	 * caller passes BPF_F_REJIT_PRESERVE_METADATA. rejit_addr_map[i] is the
+	 * new PC of original instruction i (or BPF_REJIT_ADDR_MAP_DELETED if
+	 * the instruction was removed). Used by the verifier to remap
+	 * line_info insn_off (see adjust_btf_line). Owned by the rejit syscall
+	 * path; freed once verify completes regardless of outcome.
+	 */
+	u32 *rejit_addr_map;
+	u32 rejit_addr_map_cnt;
 	struct mutex dst_mutex; /* protects dst_* pointers below, *after* prog becomes visible */
 	struct bpf_prog *dst_prog;
 	struct bpf_trampoline *dst_trampoline;

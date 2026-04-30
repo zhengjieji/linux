@@ -19578,17 +19578,89 @@ err_free:
 	return ret;
 }
 
+/* Helper: detect that we're on the BPF_F_REJIT_PRESERVE_METADATA path. The
+ * syscall layer pre-populates env->prog->aux->{btf, func_info, linfo} from
+ * the original program before bpf_check runs and stashes the caller's
+ * addr_map on aux->rejit_addr_map. Presence of rejit_addr_map is the
+ * canonical signal that the verifier should treat metadata as already
+ * validated and not re-fetch / re-check it from the (intentionally empty)
+ * caller-supplied attr fields. Cleared by syscall right after bpf_check
+ * returns regardless of outcome.
+ */
+static inline bool rejit_preserve_metadata(const struct bpf_verifier_env *env)
+{
+	return env->prog->aux->rejit_addr_map != NULL;
+}
+
 static void adjust_btf_func(struct bpf_verifier_env *env)
 {
 	struct bpf_prog_aux *aux = env->prog->aux;
-	int i;
+	u32 visible, slots, i;
 
 	if (!aux->func_info)
 		return;
 
 	/* func_info is not available for hidden subprogs */
-	for (i = 0; i < env->subprog_cnt - env->hidden_subprog_cnt; i++)
+	visible = env->subprog_cnt - env->hidden_subprog_cnt;
+	/* Defensive cap: if a buggy preserve-metadata caller (or future code
+	 * change) made env->subprog_cnt diverge from aux->func_info_cnt,
+	 * walking past the allocated end would be out-of-bounds. The strict
+	 * check in check_btf_info already rejects this in preserve mode; the
+	 * cap is belt-and-suspenders.
+	 */
+	slots = min_t(u32, visible, aux->func_info_cnt);
+	for (i = 0; i < slots; i++)
 		aux->func_info[i].insn_off = env->subprog_info[i].start;
+}
+
+/*
+ * Under BPF_F_REJIT_PRESERVE_METADATA, the syscall layer pre-populates
+ * aux->linfo with a copy of the original program's line_info. Each entry's
+ * `insn_off` still points into the original instruction stream. Remap each
+ * insn_off into the rewritten layout using the caller-provided addr_map
+ * (one new-PC per original PC, BPF_REJIT_ADDR_MAP_DELETED for instructions
+ * that the rewrite removed).
+ *
+ * Entries whose original PC was deleted by the rewrite (or falls outside
+ * the addr_map) are dropped from the array. Survivors are compacted and
+ * aux->nr_linfo is shrunk accordingly. The relative order is preserved
+ * because addr_map is monotonically non-decreasing by construction
+ * (transform passes never reorder surviving instructions).
+ *
+ * jited_linfo is rebuilt from scratch by the JIT after verify, so we do
+ * not need to touch it here.
+ */
+static void adjust_btf_line(struct bpf_verifier_env *env)
+{
+	struct bpf_prog_aux *aux = env->prog->aux;
+	const u32 *addr_map;
+	u32 addr_map_cnt;
+	u32 read_idx, write_idx;
+
+	if (!aux->linfo || !aux->nr_linfo)
+		return;
+	if (!rejit_preserve_metadata(env))
+		return;
+
+	addr_map = aux->rejit_addr_map;
+	addr_map_cnt = aux->rejit_addr_map_cnt;
+
+	for (read_idx = 0, write_idx = 0; read_idx < aux->nr_linfo; read_idx++) {
+		u32 orig_off = aux->linfo[read_idx].insn_off;
+		u32 new_off;
+
+		if (orig_off >= addr_map_cnt)
+			continue; /* original PC out of range — drop */
+		new_off = addr_map[orig_off];
+		if (new_off == BPF_REJIT_ADDR_MAP_DELETED)
+			continue; /* instruction was removed by rewrite — drop */
+
+		aux->linfo[write_idx] = aux->linfo[read_idx];
+		aux->linfo[write_idx].insn_off = new_off;
+		write_idx++;
+	}
+
+	aux->nr_linfo = write_idx;
 }
 
 #define MIN_BPF_LINEINFO_SIZE	offsetofend(struct bpf_line_info, line_col)
@@ -19798,6 +19870,17 @@ static int check_btf_info_early(struct bpf_verifier_env *env,
 	struct btf *btf;
 	int err;
 
+	/* BPF_F_REJIT_PRESERVE_METADATA: env->prog->aux->{btf, func_info}
+	 * already point at copies of the original program's metadata that the
+	 * syscall layer set up before bpf_check ran. The caller (a third-party
+	 * rewriter) intentionally submits attr->func_info_cnt == 0 etc. Don't
+	 * run check_abnormal_return — that fires when no BTF is available, but
+	 * here BTF IS available; it just wasn't supplied via attr->prog_btf_fd
+	 * because the caller doesn't own it.
+	 */
+	if (rejit_preserve_metadata(env))
+		return 0;
+
 	if (!attr->func_info_cnt && !attr->line_info_cnt) {
 		if (check_abnormal_return(env))
 			return -EINVAL;
@@ -19824,6 +19907,36 @@ static int check_btf_info(struct bpf_verifier_env *env,
 			  bpfptr_t uattr)
 {
 	int err;
+
+	/* See check_btf_info_early. Under BPF_F_REJIT_PRESERVE_METADATA,
+	 * caller-supplied metadata is empty by construction; aux->func_info
+	 * already holds a copy of the original program's func_info (insn_off
+	 * fields will be recomputed by adjust_btf_func at the end of bpf_check
+	 * from env->subprog_info). Skip both the strict count check
+	 * (func_info_cnt vs env->subprog_cnt at line 19525-equivalent) and the
+	 * per-i offset match — both check caller-supplied data we don't have.
+	 *
+	 * Also enforce: under preserve mode, env->subprog_cnt must match the
+	 * preserved func_info_cnt. Daemon passes are designed to be
+	 * intra-subprog (no addition / removal of BPF_PSEUDO_CALL targets), so
+	 * a mismatch indicates a daemon-side bug. Failing loudly with a
+	 * verifier-log entry is better than silently truncating func_info or
+	 * walking past its allocated end in adjust_btf_func.
+	 */
+	if (rejit_preserve_metadata(env)) {
+		const struct bpf_prog_aux *aux = env->prog->aux;
+		u32 expected_subprogs = aux->func_info_cnt;
+		u32 visible_subprogs = env->subprog_cnt - env->hidden_subprog_cnt;
+
+		if (aux->func_info && expected_subprogs != visible_subprogs) {
+			verbose(env,
+				"REJIT preserve-metadata: rewrite changed visible subprog count from %u to %u (hidden=%u). Daemon passes must stay intra-subprog.\n",
+				expected_subprogs, visible_subprogs,
+				env->hidden_subprog_cnt);
+			return -EINVAL;
+		}
+		return 0;
+	}
 
 	if (!attr->func_info_cnt && !attr->line_info_cnt) {
 		if (check_abnormal_return(env))
@@ -26585,6 +26698,7 @@ skip_full_check:
 	}
 
 	adjust_btf_func(env);
+	adjust_btf_line(env);
 
 err_release_maps:
 	if (ret)

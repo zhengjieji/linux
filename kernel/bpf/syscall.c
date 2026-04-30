@@ -3215,44 +3215,79 @@ static bool bpf_prog_rejit_supported(const struct bpf_prog *prog)
  *
  * Returns 0 on success, -EINVAL if the poke patterns don't match.
  */
+static struct bpf_jit_poke_descriptor *
+bpf_prog_rejit_find_matching_poke(struct bpf_prog *tmp,
+				  const struct bpf_jit_poke_descriptor *old_poke)
+{
+	u32 j;
+
+	for (j = 0; j < tmp->aux->size_poke_tab; j++) {
+		struct bpf_jit_poke_descriptor *cand = &tmp->aux->poke_tab[j];
+
+		if (cand->reason == old_poke->reason &&
+		    cand->tail_call.map == old_poke->tail_call.map &&
+		    cand->tail_call.key == old_poke->tail_call.key)
+			return cand;
+	}
+	return NULL;
+}
+
 static int bpf_prog_rejit_update_poke_tab(struct bpf_prog *prog,
 					   struct bpf_prog *tmp)
 {
 	struct bpf_jit_poke_descriptor *old_poke, *new_poke;
-	u32 i;
+	u32 i, j, unmatched_in_tmp = 0;
 
-	if (prog->aux->size_poke_tab != tmp->aux->size_poke_tab)
-		return -EINVAL;
-
-	if (!prog->aux->size_poke_tab)
+	if (!prog->aux->size_poke_tab && !tmp->aux->size_poke_tab)
 		return 0;
 
-	/* Validate that every entry references the same direct-tail-call
-	 * site in sequence.
+	/* SUBSET-only relaxation: tmp's poke_tab must be a (reason, map,
+	 * key)-matching subset of prog's. We allow:
 	 *
-	 * REJIT re-verifies and re-JITs a lifted program image. The new JIT
-	 * image can legitimately place the helper call at a different eBPF
-	 * insn index while still emitting the same poke descriptors in the
-	 * same verifier discovery order for the same map/key pair. The
-	 * runtime update path only consumes the map/key metadata together
-	 * with the refreshed JIT addresses below, so rejecting moved insn
-	 * indices unnecessarily breaks otherwise valid REJITs.
+	 *   tmp ⊆ prog: rewrite folded a branch making a tail_call
+	 *     unreachable; the verifier's REJIT verify no longer discovers
+	 *     that site. Unmatched OLD entries are zeroed out and left
+	 *     `tailcall_target_stable=false` so future poke_run map updates
+	 *     skip them instead of text_poking freed memory.
+	 *
+	 * We REJECT a superset case (tmp has entries prog doesn't) because
+	 * those new tail_call sites in tmp's JIT image (and now in prog after
+	 * swap) carry direct-jump addresses pointing at currently-installed
+	 * tail_call target progs, but no PROG_ARRAY map tracks them. When a
+	 * target prog is later unloaded, the direct-jump address becomes
+	 * stale (use-after-free). Properly supporting this requires the
+	 * caller to register prog's NEW poke entries with the relevant
+	 * maps before swap — out of scope here. Surfaces as -EINVAL so the
+	 * caller's per-pass rollback path can react.
 	 */
-	for (i = 0; i < prog->aux->size_poke_tab; i++) {
-		old_poke = &prog->aux->poke_tab[i];
-		new_poke = &tmp->aux->poke_tab[i];
+	for (j = 0; j < tmp->aux->size_poke_tab; j++) {
+		struct bpf_jit_poke_descriptor *cand = &tmp->aux->poke_tab[j];
+		bool found = false;
 
-		if (old_poke->reason != new_poke->reason ||
-		    old_poke->tail_call.map != new_poke->tail_call.map ||
-		    old_poke->tail_call.key != new_poke->tail_call.key)
-			return -EINVAL;
+		for (i = 0; i < prog->aux->size_poke_tab; i++) {
+			struct bpf_jit_poke_descriptor *op = &prog->aux->poke_tab[i];
+
+			if (op->reason == cand->reason &&
+			    op->tail_call.map == cand->tail_call.map &&
+			    op->tail_call.key == cand->tail_call.key) {
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			unmatched_in_tmp++;
 	}
+	if (unmatched_in_tmp)
+		return -EINVAL;
 
-	/* Now update each poke entry in-place.
+	/* Update each entry in the OLD program's poke_tab. The poke_tab is
+	 * not swapped (PROG_ARRAY maps reference prog->aux->poke_tab
+	 * directly) — we update its contents to point at the NEW JIT image's
+	 * direct-jump sites.
 	 *
 	 * bpf_tail_call_direct_fixup(tmp) already ran during JIT and patched
 	 * the NEW image's direct-jump sites (nop->jmp if target exists, or
-	 * left as nop+bypass).  We only need to copy the address fields so
+	 * left as nop+bypass). We only need to copy the address fields so
 	 * that future poke_run calls (triggered by map updates) patch the
 	 * correct locations in the NEW image.
 	 */
@@ -3260,7 +3295,6 @@ static int bpf_prog_rejit_update_poke_tab(struct bpf_prog *prog,
 		struct bpf_array *array;
 
 		old_poke = &prog->aux->poke_tab[i];
-		new_poke = &tmp->aux->poke_tab[i];
 
 		if (old_poke->reason != BPF_POKE_REASON_TAIL_CALL)
 			continue;
@@ -3272,17 +3306,30 @@ static int bpf_prog_rejit_update_poke_tab(struct bpf_prog *prog,
 		/* Mark unstable so concurrent poke_run skips this entry. */
 		WRITE_ONCE(old_poke->tailcall_target_stable, false);
 
-		/* Copy JIT address fields from the new image.  The actual
-		 * bytes at these addresses were already patched correctly
-		 * by bpf_tail_call_direct_fixup() during tmp's JIT.
-		 */
-		old_poke->tailcall_target = new_poke->tailcall_target;
-		old_poke->tailcall_bypass = new_poke->tailcall_bypass;
-		old_poke->bypass_addr     = new_poke->bypass_addr;
-		old_poke->adj_off         = new_poke->adj_off;
-
-		/* Mark stable again so poke_run can update this entry. */
-		WRITE_ONCE(old_poke->tailcall_target_stable, true);
+		new_poke = bpf_prog_rejit_find_matching_poke(tmp, old_poke);
+		if (new_poke) {
+			/* The new image still has this tail_call site;
+			 * adopt its addresses.
+			 */
+			old_poke->tailcall_target = new_poke->tailcall_target;
+			old_poke->tailcall_bypass = new_poke->tailcall_bypass;
+			old_poke->bypass_addr     = new_poke->bypass_addr;
+			old_poke->adj_off         = new_poke->adj_off;
+			WRITE_ONCE(old_poke->tailcall_target_stable, true);
+		} else {
+			/* Daemon's rewrite removed (made unreachable) this
+			 * tail_call site. The corresponding direct-jump
+			 * location does not exist in the new image. Zero
+			 * out the addresses and keep `tailcall_target_stable
+			 * == false` so future poke_run map updates skip the
+			 * entry instead of text_poke'ing freed memory.
+			 */
+			old_poke->tailcall_target = 0;
+			old_poke->tailcall_bypass = 0;
+			old_poke->bypass_addr     = 0;
+			old_poke->adj_off         = 0;
+			/* tailcall_target_stable left as false */
+		}
 
 		mutex_unlock(&array->aux->poke_mutex);
 	}
@@ -3592,7 +3639,7 @@ static int bpf_prog_rejit_rollback(struct bpf_prog *prog, struct bpf_prog *tmp,
 }
 
 /* last field in 'union bpf_attr' used by this command */
-#define BPF_PROG_REJIT_LAST_FIELD rejit.flags
+#define BPF_PROG_REJIT_LAST_FIELD rejit.addr_map_cnt
 #define BPF_PROG_REJIT_MAX_FD_ARRAY 64
 
 static int bpf_prog_rejit(union bpf_attr *attr)
@@ -3608,10 +3655,21 @@ static int bpf_prog_rejit(union bpf_attr *attr)
 	int ret = 0;
 	int err;
 
+	const bool preserve_metadata =
+		!!(attr->rejit.flags & BPF_F_REJIT_PRESERVE_METADATA);
+	const bool verify_only =
+		!!(attr->rejit.flags & BPF_F_REJIT_VERIFY_ONLY);
+
 	if (CHECK_ATTR(BPF_PROG_REJIT))
 		return -EINVAL;
 
-	if (attr->rejit.flags)
+	if (attr->rejit.flags &
+	    ~(BPF_F_REJIT_PRESERVE_METADATA | BPF_F_REJIT_VERIFY_ONLY))
+		return -EINVAL;
+
+	/* When preserve flag is unset, addr_map fields must be zero. */
+	if (!preserve_metadata &&
+	    (attr->rejit.addr_map || attr->rejit.addr_map_cnt))
 		return -EINVAL;
 
 	if (!capable(CAP_BPF) || !capable(CAP_SYS_ADMIN))
@@ -3630,6 +3688,29 @@ static int bpf_prog_rejit(union bpf_attr *attr)
 	err = -EOPNOTSUPP;
 	if (!bpf_prog_rejit_supported(prog))
 		goto out_put_prog;
+
+	/* When preserve flag is set, addr_map must be provided. The caller's
+	 * addr_map describes which PC each original instruction lands at in
+	 * the rewritten image. We don't strictly enforce
+	 * addr_map_cnt == prog->len because the caller may submit addr_map in
+	 * either the prog's xlated space (== prog->len) or its pre-verifier
+	 * "orig" space (== aux->orig_prog_len, accessed via
+	 * bpf_prog_get_info(fetch_orig=true)). adjust_btf_line bounds-checks
+	 * each lookup, so a mis-sized addr_map degrades to "skip the entry"
+	 * rather than corrupting metadata.
+	 *
+	 * We only require the count to be non-zero and not absurdly large
+	 * (sane upper bound: BPF_COMPLEXITY_LIMIT_INSNS, same cap that
+	 * applies to attr->rejit.insn_cnt).
+	 */
+	if (preserve_metadata) {
+		if (!attr->rejit.addr_map ||
+		    !attr->rejit.addr_map_cnt ||
+		    attr->rejit.addr_map_cnt > BPF_COMPLEXITY_LIMIT_INSNS) {
+			err = -EINVAL;
+			goto out_put_prog;
+		}
+	}
 
 	mutex_lock(&prog->aux->rejit_mutex);
 
@@ -3715,6 +3796,78 @@ static int bpf_prog_rejit(union bpf_attr *attr)
 	tmp->aux->load_time = ktime_get_boottime_ns();
 	memcpy(tmp->aux->name, prog->aux->name, sizeof(tmp->aux->name));
 
+	/* BPF_F_REJIT_PRESERVE_METADATA path: caller (a third-party rewriter
+	 * such as a daemon optimizer) does not own the program's metadata.
+	 * The kernel preserves prog->aux->{btf, func_info, line_info} on tmp
+	 * so that:
+	 *
+	 *   (a) verifier sees valid metadata even though the caller didn't
+	 *       resubmit it (check_btf_info_early early-returns when
+	 *       attr->func_info_cnt == 0 and won't overwrite tmp->aux fields)
+	 *   (b) the post-verify swap path puts symmetric, valid metadata into
+	 *       both prog and tmp — no NULL-interchange leaking the original
+	 *       BTF refcount, no user-visible loss of func_info / line_info
+	 *       on the surviving prog (transparency invariant)
+	 *   (c) addr_map (one new-PC per original insn) is stashed on
+	 *       tmp->aux for the verifier to use when remapping line_info
+	 *       insn_off (see adjust_btf_line — added in a follow-up step)
+	 */
+	if (preserve_metadata) {
+		size_t am_size = (size_t)attr->rejit.addr_map_cnt *
+				 sizeof(u32);
+
+		tmp->aux->rejit_addr_map = kvmalloc(am_size, GFP_USER);
+		if (!tmp->aux->rejit_addr_map) {
+			err = -ENOMEM;
+			goto free_tmp;
+		}
+		if (copy_from_user(tmp->aux->rejit_addr_map,
+				   u64_to_user_ptr(attr->rejit.addr_map),
+				   am_size)) {
+			err = -EFAULT;
+			goto free_tmp;
+		}
+		tmp->aux->rejit_addr_map_cnt = attr->rejit.addr_map_cnt;
+
+		if (prog->aux->btf) {
+			btf_get(prog->aux->btf);
+			tmp->aux->btf = prog->aux->btf;
+		}
+		if (prog->aux->func_info && prog->aux->func_info_cnt) {
+			size_t fi_size = prog->aux->func_info_cnt *
+					 sizeof(struct bpf_func_info);
+
+			tmp->aux->func_info = kvmemdup(prog->aux->func_info,
+						       fi_size, GFP_USER);
+			if (!tmp->aux->func_info) {
+				err = -ENOMEM;
+				goto free_tmp;
+			}
+			tmp->aux->func_info_cnt = prog->aux->func_info_cnt;
+			tmp->aux->func_info_aux = kcalloc(
+				prog->aux->func_info_cnt,
+				sizeof(struct bpf_func_info_aux),
+				GFP_KERNEL_ACCOUNT);
+			if (!tmp->aux->func_info_aux) {
+				err = -ENOMEM;
+				goto free_tmp;
+			}
+		}
+		if (prog->aux->linfo && prog->aux->nr_linfo) {
+			size_t li_size = prog->aux->nr_linfo *
+					 sizeof(struct bpf_line_info);
+
+			tmp->aux->linfo = kvmemdup(prog->aux->linfo,
+						   li_size, GFP_USER);
+			if (!tmp->aux->linfo) {
+				err = -ENOMEM;
+				goto free_tmp;
+			}
+			tmp->aux->nr_linfo = prog->aux->nr_linfo;
+			tmp->aux->linfo_idx = prog->aux->linfo_idx;
+		}
+	}
+
 	/*
 	 * For EXT (freplace) programs, the verifier calls btf_check_type_match()
 	 * which requires prog->aux->func_info, func_info_aux, and btf.
@@ -3722,9 +3875,12 @@ static int bpf_prog_rejit(union bpf_attr *attr)
 	 * them from the original program.  The verifier's check_btf_info_early()
 	 * returns early when func_info_cnt==0 in the attr and won't overwrite
 	 * these pre-populated fields.
+	 *
+	 * Skipped when preserve_metadata is set — the generic block above
+	 * already populated these fields (and more) for all prog types.
 	 */
-	if (prog->type == BPF_PROG_TYPE_EXT && prog->aux->btf &&
-	    prog->aux->func_info && prog->aux->func_info_cnt) {
+	if (!preserve_metadata && prog->type == BPF_PROG_TYPE_EXT &&
+	    prog->aux->btf && prog->aux->func_info && prog->aux->func_info_cnt) {
 		size_t fi_size = prog->aux->func_info_cnt *
 				 sizeof(struct bpf_func_info);
 
@@ -3759,8 +3915,31 @@ static int bpf_prog_rejit(union bpf_attr *attr)
 
 	err = bpf_check(&tmp, &load_attr, load_uattr,
 			BPF_PROG_REJIT_LOAD_ATTR_SIZE);
+
+	/* addr_map is only needed during verify; free it here regardless of
+	 * outcome so it isn't leaked into tmp->aux's longer-lived state.
+	 */
+	if (tmp->aux->rejit_addr_map) {
+		kvfree(tmp->aux->rejit_addr_map);
+		tmp->aux->rejit_addr_map = NULL;
+		tmp->aux->rejit_addr_map_cnt = 0;
+	}
+
 	if (err < 0)
 		goto free_tmp_noref;
+
+	/* BPF_F_REJIT_VERIFY_ONLY: caller (e.g. an optimizer daemon that's
+	 * scanning candidate rewrites) just wants to know if the verifier
+	 * accepts the new bytecode. Skip JIT, skip swap, leave the original
+	 * prog image untouched. err = 0 (success) is returned to caller via
+	 * the normal exit path; the verifier log (if any) is already in the
+	 * user-supplied log_buf via run-time bpfptr. tmp is destroyed without
+	 * affecting prog.
+	 */
+	if (verify_only) {
+		err = 0;
+		goto free_tmp_noref;
+	}
 
 	tmp = bpf_prog_select_runtime(tmp, &err);
 	if (err < 0)
@@ -3939,10 +4118,21 @@ free_tmp:
 	if (tmp->aux->attach_btf)
 		btf_put(tmp->aux->attach_btf);
 	tmp->aux->attach_btf = NULL;
+	if (tmp->aux->btf)
+		btf_put(tmp->aux->btf);
+	tmp->aux->btf = NULL;
 	kvfree(tmp->aux->func_info);
 	tmp->aux->func_info = NULL;
 	kfree(tmp->aux->func_info_aux);
 	tmp->aux->func_info_aux = NULL;
+	kvfree(tmp->aux->linfo);
+	tmp->aux->linfo = NULL;
+	tmp->aux->nr_linfo = 0;
+	if (tmp->aux->rejit_addr_map) {
+		kvfree(tmp->aux->rejit_addr_map);
+		tmp->aux->rejit_addr_map = NULL;
+		tmp->aux->rejit_addr_map_cnt = 0;
+	}
 	free_uid(tmp->aux->user);
 	kvfree(tmp->aux->orig_insns);
 	bpf_prog_free(tmp);

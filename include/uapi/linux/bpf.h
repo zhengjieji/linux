@@ -1485,6 +1485,48 @@ enum {
 /* If set, apply CHECKSUM_COMPLETE to skb and validate the checksum */
 #define BPF_F_TEST_SKB_CHECKSUM_COMPLETE	(1U << 2)
 
+/* Flags for BPF_PROG_REJIT */
+
+/* If set, the kernel preserves the program's existing metadata
+ * (prog->aux->btf, func_info, line_info) across the rejit, so a third-party
+ * caller (e.g. an optimizer daemon that did not load the program) does not
+ * need to resubmit BTF / func_info / line_info. The caller MUST set
+ * attr->rejit.{prog_btf_fd, func_info, func_info_cnt, line_info,
+ * line_info_cnt} to zero — providing them with this flag returns -EINVAL.
+ *
+ * The caller MUST also provide attr->rejit.addr_map: a u32 array of length
+ * equal to the program's original insn count, where addr_map[i] is the new
+ * PC of original instruction i in the rewritten insn stream. This is used
+ * by the verifier to remap line_info insn_off so that introspection tools
+ * (bpftool prog dump xlated etc.) keep seeing accurate per-line metadata.
+ * Use BPF_REJIT_ADDR_MAP_DELETED for original PCs whose corresponding
+ * instruction was removed by the rewrite.
+ *
+ * func_info insn_off is recomputed by the verifier from the discovered
+ * subprog layout (see adjust_btf_func) — callers do not need to (and must
+ * not) provide a func_info-specific addr_map.
+ */
+#define BPF_F_REJIT_PRESERVE_METADATA	(1U << 0)
+
+/* If set, run the verifier on the new bytecode but skip the JIT + image
+ * swap. The original program's image and metadata are unchanged regardless
+ * of verifier outcome. Used by third-party rewriters (e.g. an optimizer
+ * daemon) to test multiple candidate rewrites before committing the
+ * winning one with a final, non-VERIFY_ONLY REJIT call.
+ *
+ * On success the syscall returns 0 with the verifier log filled in (when
+ * log_level > 0). On verifier rejection it returns -EINVAL with the log
+ * describing the rejection — same observable failure mode as a non-flag
+ * REJIT that fails verification.
+ */
+#define BPF_F_REJIT_VERIFY_ONLY		(1U << 1)
+
+/* Sentinel value for attr->rejit.addr_map[i] when original insn i was
+ * deleted by the rewrite (e.g. dce). Line_info entries pointing at deleted
+ * instructions are dropped by the verifier (see adjust_btf_line).
+ */
+#define BPF_REJIT_ADDR_MAP_DELETED	((__u32)~0U)
+
 /* type for BPF_ENABLE_STATS */
 enum bpf_stats_type {
 	/* enabled run_time_ns and run_cnt */
@@ -1942,6 +1984,15 @@ union bpf_attr {
 		__aligned_u64	fd_array;
 		__u32		fd_array_cnt;
 		__u32		flags;
+		/* When BPF_F_REJIT_PRESERVE_METADATA is set in flags:
+		 * addr_map points to a u32 array of length addr_map_cnt
+		 * giving the new PC of each original instruction (or
+		 * BPF_REJIT_ADDR_MAP_DELETED for removed instructions).
+		 * addr_map_cnt MUST equal the original prog's insn count.
+		 * Both fields MUST be zero when the flag is unset.
+		 */
+		__aligned_u64	addr_map;
+		__u32		addr_map_cnt;
 	} rejit;
 
 } __attribute__((aligned(8)));
